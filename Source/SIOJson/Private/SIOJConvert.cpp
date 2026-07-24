@@ -898,22 +898,47 @@ void USIOJConvert::TrimValueKeyNames(const TSharedPtr<FJsonValue>& JsonValue)
 	else if (JsonValue->Type == EJson::Object)
 	{
 		auto JsonObject = JsonValue->AsObject();
-		for (auto Pair : JsonObject->Values)
-		{
-			const FString Key = *Pair.Key;
-			FString TrimmedKey;
 
-			bool DidNeedTrimming = TrimKey(Key, TrimmedKey);
+		// HOLLOWEDOATH FORK FIX (2026-07-21, do not drop when merging
+		// upstream): the original loop called SetField/RemoveField on
+		// JsonObject->Values while RANGE-ITERATING that same TMap, which
+		// invalidates the iterator and crashes with
+		// EXCEPTION_ACCESS_VIOLATION the first time any key actually needs
+		// trimming (TrimKey matches ANY key with two or more underscores —
+		// gameplay map data such as per-species fishing records can contain
+		// such keys, so this was reachable from ordinary character
+		// persistence via SerializeBackendData). Behavior is unchanged:
+		// iterate a snapshot of the pairs, recurse as before, and defer the
+		// key renames until after the loop.
+		TArray<TPair<FString, TSharedPtr<FJsonValue>>> Pairs;
+		Pairs.Reserve(JsonObject->Values.Num());
+		for (const auto& Pair : JsonObject->Values)
+		{
+			Pairs.Emplace(Pair.Key, Pair.Value);
+		}
+
+		TArray<TPair<FString, FString>> PendingRenames;
+		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Pairs)
+		{
+			FString TrimmedKey;
+			const bool DidNeedTrimming = TrimKey(Pair.Key, TrimmedKey);
 
 			//keep attempting sub keys even if we have a valid string
-			auto SubValue = Pair.Value;
-			TrimValueKeyNames(SubValue);
+			TrimValueKeyNames(Pair.Value);
 
 			if (DidNeedTrimming)
 			{
-				//Replace field names with the trimmed key
-				JsonObject->SetField(TrimmedKey, SubValue);
-				JsonObject->RemoveField(Key);
+				PendingRenames.Emplace(Pair.Key, TrimmedKey);
+			}
+		}
+		for (const TPair<FString, FString>& Rename : PendingRenames)
+		{
+			//Replace field names with the trimmed key
+			TSharedPtr<FJsonValue> SubValue = JsonObject->TryGetField(Rename.Key);
+			if (SubValue.IsValid())
+			{
+				JsonObject->SetField(Rename.Value, SubValue);
+				JsonObject->RemoveField(Rename.Key);
 			}
 		}
 	}
